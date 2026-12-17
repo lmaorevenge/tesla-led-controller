@@ -39,6 +39,13 @@
   select, input[type=text], input[type=number] { width:100%; font:inherit; color:var(--text); background:#0f0f15; border:1px solid var(--line); border-radius:10px; padding:11px; min-height:44px; }
   #log { font:12px/1.5 ui-monospace, Menlo, monospace; color:#b6b6c4; background:#0f0f15; border:1px solid var(--line); border-radius:10px; padding:10px; height:170px; overflow:auto; white-space:pre-wrap; word-break:break-all; }
   .warn { background:#3a1f1f; border:1px solid #6b2b2b; color:#fecaca; border-radius:10px; padding:10px; font-size:14px; margin-bottom:14px; display:none; }
+  .eff { display:flex; align-items:center; gap:6px; padding:6px 0; border-top:1px solid var(--line); }
+  .eff.cur { background:#1d2b46; border-radius:8px; }
+  .eff .play { flex:none; width:68px; padding:8px 4px; min-height:40px; font-size:14px; }
+  .eff input[type=text] { flex:1; min-width:0; min-height:40px; padding:6px 8px; font-size:14px; }
+  .eff .ic { flex:none; width:42px; padding:6px 0; min-height:40px; font-size:18px; }
+  .eff .ic.on { background:#3b2f10; border-color:#a37a14; }
+  #effList { max-height:340px; overflow:auto; -webkit-overflow-scrolling:touch; border:1px solid var(--line); border-radius:10px; padding:0 6px; margin:8px 0; }
   details summary { cursor:pointer; color:var(--dim); font-size:14px; min-height:32px; }
 </style>
 </head>
@@ -55,6 +62,7 @@
   <div id="lights"></div>
   <div class="row" style="margin-top:8px">
     <button class="primary" id="add">+ Add a light</button>
+    <button id="reconnectAll" style="flex:none">Reconnect all</button>
   </div>
 </div>
 
@@ -85,15 +93,28 @@
 
 <div class="card">
   <h2>Effects</h2>
+  <p class="target" id="effNow">Nothing playing.</p>
   <div class="row">
-    <select id="effect"></select>
-    <button id="effectGo" style="flex:none">Play</button>
-  </div>
-  <div class="row" style="margin-top:8px">
     <button id="effPrev">Previous</button>
     <button id="effNext">Next</button>
   </div>
-  <div class="sub" style="margin:8px 0 0">The controller has 210 built-in effects. Names are unknown, so they are numbered.</div>
+  <div class="row" style="margin-top:8px">
+    <button id="effAuto">Auto-step: off</button>
+    <select id="effSecs" aria-label="Seconds per effect">
+      <option value="2">every 2s</option><option value="4" selected>every 4s</option>
+      <option value="6">every 6s</option><option value="10">every 10s</option>
+    </select>
+  </div>
+  <div class="row" style="margin-top:8px">
+    <select id="effFilter" aria-label="Which effects to list">
+      <option value="visible">Show: not hidden</option>
+      <option value="fav">Show: favorites only</option>
+      <option value="all">Show: all 210</option>
+    </select>
+  </div>
+  <div id="effList"></div>
+  <button id="effCopy" style="width:100%">Copy my list (names, favorites, hidden)</button>
+  <div class="sub" style="margin:8px 0 0">The 210 effects are built into the controller and have no official names. Tap a number to play it, type your own name, ★ to favorite, 🚫 to hide. Next/Previous and auto-step skip hidden ones.</div>
 </div>
 
 <div class="card">
@@ -165,6 +186,9 @@ let orders = {};
 try { orders = JSON.parse(localStorage.getItem(STORE) || '{}'); } catch (_) { orders = {}; }
 // Known wiring quirks, used until you pick something else in the dropdown.
 const DEFAULT_ORDERS = { 'LEDDMX-00-01DF': 'RBG' };
+// Friendly names, shown instead of the Bluetooth names.
+const NICKNAMES = { 'LEDDMX-00-01DF': 'Console lights', 'LEDDMX-00-017A': 'Dashboard lights' };
+const labelFor = (name) => NICKNAMES[name] || name;
 const orderFor = (L) => ORDERS.includes(orders[L.name]) ? orders[L.name] : (DEFAULT_ORDERS[L.name] || 'RGB');
 const saveOrders = () => { try { localStorage.setItem(STORE, JSON.stringify(orders)); } catch (_) {} };
 
@@ -177,20 +201,36 @@ function log(msg) {
 }
 
 // ---- Bluetooth -----------------------------------------------------------
+const withTimeout = (promise, ms, what) => Promise.race([
+  promise,
+  new Promise((_, rej) => setTimeout(() => rej(new Error(what + ' timed out')), ms)),
+]);
+
 async function connectLight(L) {
   L.state = 'connecting…'; L.stateKind = ''; render();
   try {
-    const server = await L.device.gatt.connect();
+    const server = await withTimeout(L.device.gatt.connect(), 15000, 'connect');
     const service = await server.getPrimaryService(SERVICE);
     L.char = await service.getCharacteristic(CHAR);
     L.state = 'connected'; L.stateKind = 'on';
-    log(`${L.name}: connected`);
+    log(`${L.label}: connected`);
   } catch (e) {
     L.char = null;
     L.state = 'failed'; L.stateKind = 'err';
-    log(`${L.name}: connect failed: ${e.message || e}`);
+    log(`${L.label}: connect failed: ${e.message || e}`);
   }
   render();
+}
+
+function makeLight(device) {
+  const name = device.name || 'Unnamed light';
+  const L = { id: nextId++, name, label: labelFor(name), device, char: null, selected: true, state: '', stateKind: '' };
+  device.addEventListener('gattserverdisconnected', () => {
+    L.char = null; L.state = 'disconnected'; L.stateKind = 'err';
+    log(`${L.label}: disconnected`); render();
+  });
+  lights.push(L);
+  return L;
 }
 
 async function addLight() {
@@ -207,14 +247,26 @@ async function addLight() {
     return;
   }
   const existing = lights.find(l => l.device.id === device.id);
-  if (existing) { log(`${existing.name}: already in the list`); if (!existing.char) connectLight(existing); return; }
-  const L = { id: nextId++, name: device.name || 'Unnamed light', device, char: null, selected: true, state: '', stateKind: '' };
-  device.addEventListener('gattserverdisconnected', () => {
-    L.char = null; L.state = 'disconnected'; L.stateKind = 'err';
-    log(`${L.name}: disconnected`); render();
-  });
-  lights.push(L);
-  await connectLight(L);
+  if (existing) { log(`${existing.label}: already in the list`); if (!existing.char) connectLight(existing); return; }
+  await connectLight(makeLight(device));
+}
+
+// Try to reopen lights this browser was already allowed to use, so you don't have to
+// pick them again. Not every browser supports this (getDevices); the log says what happened.
+async function restoreLights() {
+  if (!navigator.bluetooth) return;
+  if (typeof navigator.bluetooth.getDevices !== 'function') {
+    log('Saved lights: this browser cannot reopen earlier lights (no getDevices). Use + Add a light.');
+    return;
+  }
+  let devs;
+  try { devs = await navigator.bluetooth.getDevices(); }
+  catch (e) { log('Saved lights: getDevices failed: ' + (e.message || e)); return; }
+  log(`Saved lights: browser remembers ${devs.length} device(s)`);
+  const fresh = devs.filter(d => (d.name || '').startsWith('LEDDMX') && !lights.some(l => l.device.id === d.id));
+  fresh.forEach(makeLight);
+  render();
+  await Promise.all(lights.filter(l => !l.char).map(connectLight));
 }
 
 async function sendTo(L, bytes) {
@@ -229,11 +281,11 @@ async function sendSelected(bytesOrFn, label) {
   if (!targets.length) { log('No light selected'); return; }
   // bytesOrFn may be a function of the light, for per-light frames (color order).
   const framesFor = targets.map(t => typeof bytesOrFn === 'function' ? bytesOrFn(t) : bytesOrFn);
-  targets.forEach((t, i) => log(`→ ${label}: ${hex(framesFor[i])}  [${t.name}]`));
+  targets.forEach((t, i) => log(`→ ${label}: ${hex(framesFor[i])}  [${t.label}]`));
   // Writes go out in parallel: each light has its own connection.
   const results = await Promise.allSettled(targets.map((t, i) => sendTo(t, framesFor[i])));
   results.forEach((r, i) => {
-    if (r.status === 'rejected') log(`  ✗ ${targets[i].name}: ${r.reason && r.reason.message || r.reason}`);
+    if (r.status === 'rejected') log(`  ✗ ${targets[i].label}: ${r.reason && r.reason.message || r.reason}`);
   });
 }
 
@@ -241,14 +293,17 @@ async function sendSelected(bytesOrFn, label) {
 const powerMode = () => $('powerMode').value;
 
 function setColor(rgb) {
+  stopAuto();
   lastColor = rgb;
   return sendSelected((L) => Frames.color(...applyOrder(rgb, orderFor(L))), `color rgb(${rgb.join(',')})`);
 }
 async function powerOn() {
+  stopAuto();
   if (powerMode() === 'C') return setColor(lastColor);
   return sendSelected(Frames.powerOn(powerMode()), 'power on');
 }
 async function powerOff() {
+  stopAuto();
   if (powerMode() === 'C') return sendSelected(Frames.color(0,0,0), 'power off (black)');  // black is the same in any order
   return sendSelected(Frames.powerOff(powerMode()), 'power off');
 }
@@ -274,15 +329,15 @@ function render() {
     const cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = L.selected;
     cb.addEventListener('change', () => { L.selected = cb.checked; renderTarget(); });
     const nm = document.createElement('div'); nm.className = 'name';
-    const b = document.createElement('b'); b.textContent = L.name;
-    const st = document.createElement('span'); st.className = 'state ' + L.stateKind; st.textContent = L.state;
-    const ord = document.createElement('select'); ord.setAttribute('aria-label', 'Color order for ' + L.name);
+    const b = document.createElement('b'); b.textContent = L.label;
+    const st = document.createElement('span'); st.className = 'state ' + L.stateKind; st.textContent = (L.label !== L.name ? L.name + ' · ' : '') + L.state;
+    const ord = document.createElement('select'); ord.setAttribute('aria-label', 'Color order for ' + L.label);
     for (const o of ORDERS) { const op = document.createElement('option'); op.value = o; op.textContent = 'Color order: ' + o + (o === 'RGB' ? ' (normal)' : ''); ord.append(op); }
     ord.value = orderFor(L);
     ord.addEventListener('change', () => {
       orders[L.name] = ord.value; saveOrders();
-      log(`${L.name}: color order ${ord.value}`);
-      if (L.char) sendTo(L, Frames.color(...applyOrder(lastColor, ord.value))).catch(e => log(`  ✗ ${L.name}: ${e.message || e}`));
+      log(`${L.label}: color order ${ord.value}`);
+      if (L.char) sendTo(L, Frames.color(...applyOrder(lastColor, ord.value))).catch(e => log(`  ✗ ${L.label}: ${e.message || e}`));
     });
     nm.append(b, st, ord);
     row.append(cb, nm);
@@ -291,7 +346,7 @@ function render() {
       rc.addEventListener('click', () => connectLight(L)); row.append(rc);
     }
     const rm = document.createElement('button'); rm.textContent = 'Remove';
-    rm.addEventListener('click', () => { try { L.device.gatt.disconnect(); } catch (_) {} lights.splice(lights.indexOf(L), 1); log(`${L.name}: removed`); render(); });
+    rm.addEventListener('click', () => { try { L.device.gatt.disconnect(); } catch (_) {} lights.splice(lights.indexOf(L), 1); log(`${L.label}: removed`); render(); });
     row.append(rm);
     box.append(row);
   }
@@ -305,7 +360,7 @@ function renderTarget() {
   if (!sel.length) { t.textContent = 'Nothing selected. Tick a light above.'; return; }
   t.append('Commands go to: ');
   const b = document.createElement('b');
-  b.textContent = sel.length === lights.length ? `all ${lights.length} lights` : sel.map(l => l.name).join(' + ');
+  b.textContent = sel.length === lights.length ? `all ${lights.length} lights` : sel.map(l => l.label).join(' + ');
   t.append(b);
 }
 
@@ -324,14 +379,90 @@ $('brightness').addEventListener('input', (e) => {
   brTimer = setTimeout(() => sendSelected(Frames.brightness(v), `brightness ${v}%`), 120);
 });
 
-const sel = $('effect');
-for (let i = 1; i <= 210; i++) { const o = document.createElement('option'); o.value = i; o.textContent = 'Effect ' + i; sel.append(o); }
-const playEffect = () => sendSelected(Frames.effect(+sel.value), `effect ${sel.value}`);
-$('effectGo').addEventListener('click', playEffect);
-$('effPrev').addEventListener('click', () => { sel.value = +sel.value > 1 ? +sel.value - 1 : 210; playEffect(); });
-$('effNext').addEventListener('click', () => { sel.value = +sel.value < 210 ? +sel.value + 1 : 1; playEffect(); });
+// ---- Effects browser -------------------------------------------------------
+// Names, favorites and hidden effects are yours; they're saved in this browser.
+const EFF_KEY = 'tesla-led-controller:effects';
+let eff = { names: {}, fav: [], hidden: [] };
+try { const saved = JSON.parse(localStorage.getItem(EFF_KEY) || 'null'); if (saved) eff = { names: saved.names || {}, fav: saved.fav || [], hidden: saved.hidden || [] }; } catch (_) {}
+const effSave = () => { try { localStorage.setItem(EFF_KEY, JSON.stringify(eff)); } catch (_) {} };
+const isFav = (n) => eff.fav.includes(n);
+const isHidden = (n) => eff.hidden.includes(n);
+const toggleIn = (arr, n) => { const i = arr.indexOf(n); if (i >= 0) arr.splice(i, 1); else arr.push(n); };
+const effName = (n) => eff.names[n] ? `Effect ${n} · ${eff.names[n]}` : `Effect ${n}`;
+let curEff = 0, autoTimer = null;
+
+function visibleEffects() {
+  const f = $('effFilter').value, out = [];
+  for (let n = 1; n <= 210; n++) {
+    if (f === 'fav' ? isFav(n) : f === 'visible' ? !isHidden(n) : true) out.push(n);
+  }
+  return out;
+}
+function renderEffNow() { $('effNow').textContent = curEff ? 'Playing: ' + effName(curEff) : 'Nothing playing.'; }
+
+function renderEffects() {
+  const box = $('effList'); box.replaceChildren();
+  const list = visibleEffects();
+  if (!list.length) { const d = document.createElement('div'); d.className = 'sub'; d.style.padding = '10px 4px'; d.textContent = 'Nothing to show with this filter.'; box.append(d); }
+  for (const n of list) {
+    const row = document.createElement('div'); row.className = 'eff' + (n === curEff ? ' cur' : ''); row.dataset.n = n;
+    const play = document.createElement('button'); play.className = 'play'; play.textContent = '▶ ' + n;
+    play.addEventListener('click', () => { playEffect(n); });
+    const name = document.createElement('input'); name.type = 'text'; name.placeholder = 'name it…'; name.value = eff.names[n] || '';
+    name.setAttribute('aria-label', 'Name for effect ' + n); name.maxLength = 40;
+    name.addEventListener('change', () => { const v = name.value.trim(); if (v) eff.names[n] = v; else delete eff.names[n]; effSave(); renderEffNow(); });
+    const fav = document.createElement('button'); fav.className = 'ic' + (isFav(n) ? ' on' : ''); fav.textContent = isFav(n) ? '★' : '☆'; fav.setAttribute('aria-label', 'Favorite effect ' + n);
+    fav.addEventListener('click', () => { toggleIn(eff.fav, n); effSave(); renderEffects(); });
+    const hide = document.createElement('button'); hide.className = 'ic' + (isHidden(n) ? ' on' : ''); hide.textContent = isHidden(n) ? '👁' : '🚫'; hide.setAttribute('aria-label', (isHidden(n) ? 'Unhide' : 'Hide') + ' effect ' + n);
+    hide.addEventListener('click', () => { toggleIn(eff.hidden, n); effSave(); renderEffects(); });
+    row.append(play, name, fav, hide);
+    box.append(row);
+  }
+}
+
+function playEffect(n) {
+  curEff = n;
+  renderEffNow();
+  document.querySelectorAll('#effList .eff').forEach(r => r.classList.toggle('cur', +r.dataset.n === n));
+  return sendSelected(Frames.effect(n), `effect ${n}`);
+}
+function stepEffect(dir) {
+  const list = visibleEffects(); if (!list.length) return;
+  let next;
+  if (dir > 0) next = list.find(n => n > curEff) ?? list[0];
+  else next = [...list].reverse().find(n => n < curEff) ?? list[list.length - 1];
+  playEffect(next);
+  const row = document.querySelector(`#effList .eff[data-n="${next}"]`);
+  if (row) row.scrollIntoView({ block: 'nearest' });
+}
+function stopAuto() {
+  if (autoTimer) { clearInterval(autoTimer); autoTimer = null; }
+  $('effAuto').textContent = 'Auto-step: off';
+}
+function startAuto() {
+  stopAuto();
+  $('effAuto').textContent = 'Auto-step: ON (tap to stop)';
+  stepEffect(1);
+  autoTimer = setInterval(() => stepEffect(1), +$('effSecs').value * 1000);
+}
+$('effAuto').addEventListener('click', () => autoTimer ? stopAuto() : startAuto());
+$('effSecs').addEventListener('change', () => { if (autoTimer) startAuto(); });
+$('effPrev').addEventListener('click', () => stepEffect(-1));
+$('effNext').addEventListener('click', () => stepEffect(1));
+$('effFilter').addEventListener('change', renderEffects);
+$('effCopy').addEventListener('click', async () => {
+  const named = Object.keys(eff.names).map(Number).sort((a, b) => a - b).map(n => `${n} = ${eff.names[n]}`);
+  const text = [
+    'Favorites: ' + ([...eff.fav].sort((a, b) => a - b).map(n => eff.names[n] ? `${n} (${eff.names[n]})` : n).join(', ') || 'none'),
+    'Hidden: ' + ([...eff.hidden].sort((a, b) => a - b).join(', ') || 'none'),
+    'Names: ' + (named.join('; ') || 'none'),
+  ].join('\n');
+  try { await navigator.clipboard.writeText(text); log('Effect list copied'); }
+  catch (_) { log('Copy failed. Your list:\n' + text); }
+});
 
 $('add').addEventListener('click', addLight);
+$('reconnectAll').addEventListener('click', () => lights.filter(l => !l.char).forEach(connectLight));
 $('allOn').addEventListener('click', () => allPower(true));
 $('allOff').addEventListener('click', () => allPower(false));
 $('selAll').addEventListener('click', () => { lights.forEach(l => l.selected = true); render(); });
@@ -348,7 +479,9 @@ $('copyLog').addEventListener('click', async () => {
 
 if (!navigator.bluetooth) $('unsupported').style.display = 'block';
 render();
+renderEffects();
 log('Ready. UA: ' + navigator.userAgent);
+restoreLights();
 </script>
 </body>
 </html>
