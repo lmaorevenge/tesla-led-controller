@@ -163,7 +163,9 @@ let lastColor = [255, 0, 0];
 const STORE = 'tesla-led-controller:orders';
 let orders = {};
 try { orders = JSON.parse(localStorage.getItem(STORE) || '{}'); } catch (_) { orders = {}; }
-const orderFor = (L) => ORDERS.includes(orders[L.name]) ? orders[L.name] : 'RGB';
+// Known wiring quirks, used until you pick something else in the dropdown.
+const DEFAULT_ORDERS = { 'LEDDMX-00-01DF': 'RBG' };
+const orderFor = (L) => ORDERS.includes(orders[L.name]) ? orders[L.name] : (DEFAULT_ORDERS[L.name] || 'RGB');
 const saveOrders = () => { try { localStorage.setItem(STORE, JSON.stringify(orders)); } catch (_) {} };
 
 const $ = (id) => document.getElementById(id);
